@@ -1508,7 +1508,11 @@ export async function _fetchCachedModels() {
     const data = await res.json();
     _dlWp.destroy();
 
-    const ready = data.models.filter(m => m.status === 'ready' && !m.size.includes('MB'));
+    // CHANGELOG: `!m.size.includes('MB')` clause excluded any model whose
+    // size is reported in MB — i.e. all sub-1GB models — which 
+    // hid small GGUFs (0.5B–3B). `status === 'ready'` already excludes partial
+    // downloads (those report status 'downloading').
+    const ready = data.models.filter(m => m.status === 'ready');
     const downloading = data.models.filter(m => m.status === 'downloading');
     const allModels = [...ready, ...downloading];
     _cachedAllModels = allModels;
