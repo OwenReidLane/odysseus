@@ -831,3 +831,76 @@ def test_mcp_oauth_page_escapes_reflected_values():
     body = text.split("def _oauth_authorize_page(", 1)[1].split("return f", 1)[0]
     for var in ("auth_url", "server_id", "host"):
         assert f"{var} = html.escape({var}" in body, var
+
+
+# ── DNS rebinding (audit finding 8.1) ────────────────────────────────
+# _public_http_url can return True for a hostname that resolves to a
+# public IP at check time, but httpx.get then re-resolves the same
+# hostname and connects to whatever DNS says now — which an attacker
+# can flip to 127.0.0.1 between the check and the connect. The fix is
+# to resolve once per hop, pin the connection to the resolved IP, and
+# keep the original Host header so the request is still valid for the
+# server's SNI / vhost check.
+
+import httpx as _httpx
+
+
+def test_dns_rebinding_blocked_by_resolve_gate(monkeypatch):
+    from src.search import content
+
+    monkeypatch.setattr(content, "_resolve_hostname_ips",
+                        lambda host: [_ipaddr.ip_address("10.0.0.5")])
+
+    with _pytest.raises(_httpx.RequestError) as exc:
+        content._resolve_public_ips("https://attacker.example/")
+    assert "non-public" in str(exc.value).lower()
+
+
+def test_dns_rebinding_pins_to_resolved_ip(monkeypatch):
+    from src.search import content
+
+    ip = _ipaddr.ip_address("93.184.216.34")
+
+    captured_via_pin = {}
+
+    class _RecordingClient:
+        def __init__(self, *a, **k): pass
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def build_request(self, method, url, headers=None, content=None):
+            captured_via_pin["url"] = url
+            captured_via_pin["host_header"] = (headers or {}).get("host")
+            return _httpx.Request(method, url, headers=headers, content=content)
+        def send(self, request):
+            return _httpx.Response(200, request=request)
+
+    monkeypatch.setattr(_httpx, "Client", _RecordingClient)
+
+    pin_transport = content._PinnedTransport(ip)
+    pin_transport.handle_request(_httpx.Request("GET", "https://example.com/path?q=1"))
+
+    assert captured_via_pin["url"].startswith("https://93.184.216.34"), captured_via_pin["url"]
+    assert captured_via_pin["host_header"] == "example.com", captured_via_pin["host_header"]
+
+
+def test_dns_rebinding_redirect_to_private_blocked(monkeypatch):
+    from src.search import content
+
+    monkeypatch.setattr(content, "_resolve_hostname_ips",
+                        lambda host: [_ipaddr.ip_address("93.184.216.34")])
+
+    class _Resp:
+        status_code = 302
+        headers = {"location": "http://169.254.169.254/latest/"}
+
+    class _FakeClient:
+        def __init__(self, *a, **k): pass
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def get(self, url): return _Resp()
+
+    monkeypatch.setattr(_httpx, "Client", _FakeClient)
+
+    with _pytest.raises(_httpx.RequestError) as exc:
+        content._get_public_url("http://public.example/start", headers={}, timeout=5)
+    assert "non-public" in str(exc.value).lower()
