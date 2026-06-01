@@ -10,7 +10,7 @@ import logging
 import socket
 from datetime import datetime, timedelta
 from typing import List
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin, urlparse, urlunparse
 
 import httpx
 from bs4 import BeautifulSoup
@@ -65,27 +65,74 @@ def _public_http_url(url: str) -> bool:
         ips = _resolve_hostname_ips(host)
     except OSError:
         return False
-    # Fail closed: a hostname that resolves to nothing is treated as
-    # non-public (an empty all(...) would otherwise return True).
     return bool(ips) and all(not _is_private_address(ip) for ip in ips)
 
 
-def _get_public_url(url: str, *, headers: dict, timeout: int) -> httpx.Response:
-    if not _public_http_url(url):
-        raise httpx.RequestError(f"Blocked non-public URL: {url}")
+def _resolve_public_ips(url: str) -> List[ipaddress._BaseAddress]:
+    """Resolve a URL's hostname to IPs that are all public.
 
+    Rejects literal IPs that are private, names that resolve to private IPs,
+    and hostnames that fail to resolve. This is the gate the actual connection
+    must pass through — call it on every hop, not just the first.
+    """
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise httpx.RequestError(f"Blocked non-public URL: {url}")
+    host = parsed.hostname.strip().lower()
+    if host in ("localhost", "metadata.google.internal", "metadata"):
+        raise httpx.RequestError(f"Blocked non-public hostname: {host}")
+    try:
+        ip = ipaddress.ip_address(host)
+        if _is_private_address(ip):
+            raise httpx.RequestError(f"Blocked non-public IP literal: {host}")
+        return [ip]
+    except httpx.RequestError:
+        raise
+    except ValueError:
+        pass
+    ips = _resolve_hostname_ips(host)
+    if not ips or any(_is_private_address(ip) for ip in ips):
+        raise httpx.RequestError(f"Blocked non-public URL: {url}")
+    return ips
+
+
+class _PinnedTransport(httpx.BaseTransport):
+    """Force every connection to a specific IP while keeping the original
+    Host header / SNI intact. Defeats DNS rebinding between the SSRF check
+    and the actual TCP connect.
+    """
+
+    def __init__(self, ip: ipaddress._BaseAddress):
+        self._ip = ip
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        parsed = urlparse(str(request.url))
+        default_port = 443 if parsed.scheme == "https" else 80
+        port = parsed.port or default_port
+        if self._ip.version == 6:
+            netloc = f"[{self._ip}]:{port}"
+        else:
+            netloc = f"{self._ip}:{port}"
+        pinned_url = urlunparse((parsed.scheme, netloc, parsed.path, parsed.params, parsed.query, parsed.fragment))
+        with httpx.Client() as client:
+            return client.send(
+                client.build_request(request.method, pinned_url, headers=request.headers, content=request.content)
+            )
+
+
+def _get_public_url(url: str, *, headers: dict, timeout: int) -> httpx.Response:
     current = url
-    with httpx.Client(headers=headers, timeout=timeout, follow_redirects=False) as client:
-        for _ in range(8):
-            response = client.get(current)
-            if response.status_code not in (301, 302, 303, 307, 308):
-                return response
-            location = response.headers.get("location")
-            if not location:
-                return response
-            current = urljoin(current, location)
-            if not _public_http_url(current):
-                raise httpx.RequestError(f"Blocked redirect to non-public URL: {current}")
+    for _ in range(8):
+        ips = _resolve_public_ips(current)
+        client = httpx.Client(headers=headers, timeout=timeout, follow_redirects=False, transport=_PinnedTransport(ips[0]))
+        with client as pinned:
+            response = pinned.get(current)
+        if response.status_code not in (301, 302, 303, 307, 308):
+            return response
+        location = response.headers.get("location")
+        if not location:
+            return response
+        current = urljoin(current, location)
     raise httpx.RequestError("Too many redirects")
 
 # PDF extraction (optional dependency)

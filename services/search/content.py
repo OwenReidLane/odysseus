@@ -9,7 +9,7 @@ import logging
 import socket
 from datetime import datetime, timedelta
 from typing import List
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin, urlparse, urlunparse
 
 import httpx
 from bs4 import BeautifulSoup
@@ -78,12 +78,59 @@ def _public_http_url(url: str) -> bool:
         return False
 
 
+def _resolve_public_ips(url: str) -> list[ipaddress._BaseAddress]:
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise httpx.RequestError(f"Blocked non-public URL: {url}")
+    host = (parsed.hostname or "").strip().lower()
+    if host in ("localhost", "metadata", "metadata.google.internal"):
+        raise httpx.RequestError(f"Blocked non-public hostname: {host}")
+    try:
+        ip = ipaddress.ip_address(host)
+        if _is_private_address(ip):
+            raise httpx.RequestError(f"Blocked non-public IP literal: {host}")
+        return [ip]
+    except httpx.RequestError:
+        raise
+    except ValueError:
+        pass
+    addrs = _resolve_hostname_ips(host)
+    if not addrs or any(_is_private_address(a) for a in addrs):
+        raise httpx.RequestError(f"Blocked non-public URL: {url}")
+    return addrs
+
+
+class _PinnedTransport(httpx.BaseTransport):
+    """Force every connection to a specific IP while keeping the original
+    Host header / SNI intact. Defeats DNS rebinding between the SSRF check
+    and the actual TCP connect.
+    """
+
+    def __init__(self, ip: ipaddress._BaseAddress):
+        self._ip = ip
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        parsed = urlparse(str(request.url))
+        default_port = 443 if parsed.scheme == "https" else 80
+        port = parsed.port or default_port
+        if self._ip.version == 6:
+            netloc = f"[{self._ip}]:{port}"
+        else:
+            netloc = f"{self._ip}:{port}"
+        pinned_url = urlunparse((parsed.scheme, netloc, parsed.path, parsed.params, parsed.query, parsed.fragment))
+        with httpx.Client() as client:
+            return client.send(
+                client.build_request(request.method, pinned_url, headers=request.headers, content=request.content)
+            )
+
+
 def _get_public_url(url: str, headers: dict, timeout: int, max_redirects: int = 5) -> httpx.Response:
     current = url
     for _ in range(max_redirects + 1):
-        if not _public_http_url(current):
-            raise httpx.RequestError("Blocked private/internal URL", request=httpx.Request("GET", current))
-        response = httpx.get(current, headers=headers, timeout=timeout, follow_redirects=False)
+        ips = _resolve_public_ips(current)
+        client = httpx.Client(headers=headers, timeout=timeout, follow_redirects=False, transport=_PinnedTransport(ips[0]))
+        with client as pinned:
+            response = pinned.get(current)
         if response.status_code not in (301, 302, 303, 307, 308):
             return response
         location = response.headers.get("location")
